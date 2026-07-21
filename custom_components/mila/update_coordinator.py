@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from milasdk import MilaApi, MilaError, OAuthError
 
 from .auth import MilaConfigEntryAuth, MilaOauthImplementation
+from .smart_modes import MilaRoomModes
 from .const import (
     DATAKEY_ACCOUNT,
     DATAKEY_APPLIANCE,
@@ -38,6 +39,9 @@ class MilaUpdateCoordinator(DataUpdateCoordinator):
         oauth_impl = MilaOauthImplementation(hass, config_entry)
         self._auth = MilaConfigEntryAuth(hass, config_entry, oauth_impl)
         self._api = MilaApi(self._auth)
+        # Room-scoped smart modes (moved off Appliance in the current Mila API,
+        # which milasdk 2026.1.3 doesn't support). See smart_modes.py.
+        self.room_modes = MilaRoomModes(self._auth)
 
         options = config_entry.options
         self._update_interval = options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
@@ -109,6 +113,19 @@ class MilaUpdateCoordinator(DataUpdateCoordinator):
                 data[DATAKEY_APPLIANCE] = {x["id"]: x for x in await self._api.get_appliances()}
             async with async_timeout.timeout(self._timeout):
                 data[DATAKEY_LOCATION] = {f"loc_{x['id']}": x for x in await self._api.get_location_data()}
+
+            # Smart modes moved onto the Room in the current API; fetch them
+            # separately and merge into each appliance's room data so the switch
+            # entities can read their state. A failure here must not break the
+            # rest of the update (sensors, fan, etc.).
+            try:
+                async with async_timeout.timeout(self._timeout):
+                    smart_modes = await self.room_modes.async_get_appliance_smart_modes()
+                for appliance_id, appliance in data[DATAKEY_APPLIANCE].items():
+                    if appliance_id in smart_modes:
+                        appliance.setdefault("room", {})["smartModes"] = smart_modes[appliance_id]
+            except Exception as ex:  # noqa: BLE001 - defensive; keep the update alive
+                _LOGGER.warning("Unable to fetch Mila smart modes: %s", ex)
 
             #build the device list if needed
             if not self._initialized:
