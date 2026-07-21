@@ -1,29 +1,22 @@
 import logging
 from typing import Any, Optional
-from milasdk import SmartModeKind
 
 from ...const import DOMAIN
 from ...devices import MilaAppliance
-from ...smart_modes import SMART_MODE_FIELD
+from ...smart_modes import SmartModeDef
 from ..common import MilaSwitch
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class MilaSmartModeSwitch(MilaSwitch):
-    def __init__(
-        self,
-        device: MilaAppliance,
-        name: str,
-        smartmode_kind: SmartModeKind,
-        icon: Optional[str] = None
-    ):
-        super().__init__(device, name, icon)
-        self._smartmode_kind = smartmode_kind
+    def __init__(self, device: MilaAppliance, mode: SmartModeDef):
+        super().__init__(device, mode.name, mode.icon)
+        self._mode = mode
 
     @property
     def unique_id(self) -> str:
-        return f"{DOMAIN}_{self.device.id}_smartmode_{self._smartmode_kind}".lower()
+        return f"{DOMAIN}_{self.device.id}_smartmode_{self._mode.field}".lower()
 
     @property
     def device(self) -> MilaAppliance:
@@ -39,7 +32,7 @@ class MilaSmartModeSwitch(MilaSwitch):
             smart_modes: Optional[dict[str, Any]] = room.get("smartModes")
             if not smart_modes:
                 return None
-            mode = smart_modes.get(SMART_MODE_FIELD[self._smartmode_kind])
+            mode = smart_modes.get(self._mode.field)
             if isinstance(mode, dict) and "isEnabled" in mode:
                 return bool(mode["isEnabled"])
             return None
@@ -48,7 +41,7 @@ class MilaSmartModeSwitch(MilaSwitch):
             return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.device.set_smart_mode(self._smartmode_kind, True)
+        await self.device.set_smart_mode(self._mode, True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.device.set_smart_mode(self._smartmode_kind, False)
+        await self.device.set_smart_mode(self._mode, False)

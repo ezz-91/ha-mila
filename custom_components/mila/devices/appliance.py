@@ -17,9 +17,18 @@ from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorStateClass
 )
-from milasdk import MilaApi, ApplianceSensorKind, SmartModeKind, SoundsConfig
+from milasdk import MilaApi, ApplianceSensorKind, SoundsConfig
 
 from ..util import camel_case_split, coalesce
+from ..smart_modes import (
+    SMART_MODES,
+    SmartModeDef,
+    fan_speed_enum,
+    PERFORMANCE_MODE_AUTOMATIC,
+    PERFORMANCE_MODE_MANUAL,
+    DEFAULT_PROFILE,
+    FAN_SPEED_OFF,
+)
 from .device import MilaDevice
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,10 +61,13 @@ class MilaAppliance(MilaDevice):
     def _device_data(self) -> benedict:
         return self._appliance_data[self.id]
 
-    async def set_smart_mode(self, mode: SmartModeKind, is_enabled: bool):
-        # Smart modes are room-scoped in the current Mila API (milasdk's
-        # appliance-scoped mutations no longer exist server-side).
-        await self._coordinator.room_modes.async_set_smart_mode(self.room_id, mode, is_enabled)
+    async def set_smart_mode(self, mode: SmartModeDef, is_enabled: bool):
+        # Smart modes are room-scoped in the current Mila API. Pass the current
+        # mode data so any fanMode/schedule is preserved on toggle.
+        current = self._device_data.get(f"room.smartModes.{mode.field}")
+        await self._coordinator.room_modes.async_set_smart_mode(
+            self.room_id, mode, is_enabled, current
+        )
         await self._coordinator.async_request_refresh()
 
     async def set_sound_mode(self, mode: SoundsConfig):
@@ -63,15 +75,29 @@ class MilaAppliance(MilaDevice):
         await self._coordinator.async_request_refresh()
 
     async def set_fan_mode(self, mode: str):
-        if mode == "Automagic":
-            await self._api.set_automagic_mode(self.room_id)
-        else:
-            await self._api.set_manual_mode(self.room_id, 10)
+        # Fan control is room-scoped (applyRoomPerformanceConfig) in the current
+        # API; the input requires mode+profile+fanSpeed, so preserve the current
+        # profile and speed and only change the mode.
+        config = self._device_data.get("room.performanceConfig") or {}
+        performance_mode = (
+            PERFORMANCE_MODE_AUTOMATIC if mode == "Automagic" else PERFORMANCE_MODE_MANUAL
+        )
+        await self._coordinator.room_modes.async_set_performance_config(
+            self.room_id,
+            performance_mode,
+            config.get("profile") or DEFAULT_PROFILE,
+            config.get("fanSpeed") or FAN_SPEED_OFF,
+        )
         await self._coordinator.async_request_refresh()
 
     async def set_fan_speed(self, percentage: Optional[int]):
-        await self._api.set_manual_mode(self.room_id, percentage)
-        await self._api.force_room_data(self.room_id)
+        config = self._device_data.get("room.performanceConfig") or {}
+        await self._coordinator.room_modes.async_set_performance_config(
+            self.room_id,
+            PERFORMANCE_MODE_MANUAL,
+            config.get("profile") or DEFAULT_PROFILE,
+            fan_speed_enum(percentage),
+        )
         await self._coordinator.async_request_refresh()
 
     def _get_all_entities(self) -> List[Entity]:
@@ -109,14 +135,12 @@ class MilaAppliance(MilaDevice):
             MilaApplianceMeasurementSensor(self, "VOC", ApplianceSensorKind.Voc, device_class=SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS, uom=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER, uom_conversion_factor=TVOC_PPB_TO_UGM3),
             MilaApplianceMeasurementSensor(self, "Temperature", ApplianceSensorKind.Temperature, uom=UnitOfTemperature.CELSIUS, device_class=SensorDeviceClass.TEMPERATURE, precision=1),
 
-            # Quarantine and PowerSaver are readable but have no room mutation on
-            # the current API, so they are not exposed as (toggleable) switches.
-            MilaSmartModeSwitch(self, SmartModeKind.Quiet, SmartModeKind.Quiet, "mdi:ear-hearing-off"),
-            MilaSmartModeSwitch(self, "Child Lock", SmartModeKind.ChildLock, "mdi:lock"),
-            MilaSmartModeSwitch(self, SmartModeKind.Housekeeper, SmartModeKind.Housekeeper, "mdi:broom"),
-            MilaSmartModeSwitch(self, SmartModeKind.Sleep, SmartModeKind.Sleep, "mdi:sleep"),
-            MilaSmartModeSwitch(self, SmartModeKind.Turndown, SmartModeKind.Turndown, "mdi:bed"),
-            MilaSmartModeSwitch(self, SmartModeKind.Whitenoise, SmartModeKind.Whitenoise, "mdi:waveform"),
+            MilaAppliancePathSensor(self, "Occupancy", "room.occupants", icon="mdi:account-group", state_class=SensorStateClass.MEASUREMENT),
+
+            # Room smart-mode switches (Quarantine/PowerSaver/Chronic are readable
+            # but not offered as toggles by Mila, so they are excluded). See
+            # smart_modes.SMART_MODES.
+            *(MilaSmartModeSwitch(self, mode) for mode in SMART_MODES),
 
             MilaApplianceFan(self),
             MilaSoundModeSelect(self)

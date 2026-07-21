@@ -1,96 +1,156 @@
-"""Room-scoped smart mode support for the current Mila API.
+"""Room-scoped smart modes, fan (performance) control and occupancy for the
+current Mila API.
 
-Mila moved smart modes off the Appliance and onto the Room:
+Mila moved this functionality off the Appliance and onto the Room, and renamed
+the mutations. milasdk 2026.1.3 still uses the old appliance-scoped fields
+(Appliance.smartModes, applySleepMode, applyRoomManualMode, ...), which the live
+server rejects as "undefined". We talk to the current API directly over
+milasdk's authenticated transport using a schema-less gql client.
 
-  * READ  : Room.smartModes { quiet { isEnabled } sleep { isEnabled } ... }
-  * WRITE : applyRoom<Mode>Mode(roomId, isEnabled [, fanMode])
-
-The pinned milasdk (2026.1.3) still ships the old appliance-scoped schema
-(Appliance.smartModes / applySleepMode(applianceId, ...)), which the live server
-now rejects with "field undefined". Rather than depend on an SDK update, we talk
-to the current API directly through milasdk's own authenticated transport, using
-a schema-less gql client (server-side validation only).
+Current API used here:
+  * read : Room { occupants, performanceConfig { mode profile fanSpeed },
+                  smartModes { <mode> { isEnabled [fanMode] [schedule...] } } }
+  * mode : applyRoom<Mode>Mode(roomId, isEnabled [, fanMode] [, schedule])
+  * fan  : applyRoomPerformanceConfig(input: { roomId, mode, profile, fanSpeed })
 """
 import logging
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from gql import Client, gql
-from milasdk import API_BASE_URL, AuthenticatedAIOHTTPTransport, SmartModeKind
+from milasdk import API_BASE_URL, AuthenticatedAIOHTTPTransport
 from milasdk.auth import AbstractAsyncSession
 
 _LOGGER = logging.getLogger(__name__)
 
-# SmartModeKind -> camelCase field on the SmartModes type (also the read key).
-SMART_MODE_FIELD = {kind: kind.value[0].lower() + kind.value[1:] for kind in SmartModeKind}
 
-# SmartModeKind -> (room mutation name, fanMode enum literal or None).
-# Quarantine and PowerSaver are readable but have no room mutation on the current
-# API, so they cannot be toggled and are intentionally absent here.
-ROOM_MODE_MUTATIONS = {
-    SmartModeKind.Quiet: ("applyRoomQuietMode", None),
-    SmartModeKind.Housekeeper: ("applyRoomHousekeeperMode", None),
-    SmartModeKind.Sleep: ("applyRoomSleepMode", "Lowest"),
-    SmartModeKind.Turndown: ("applyRoomTurndownMode", "Highest"),
-    SmartModeKind.Whitenoise: ("applyRoomWhitenoiseMode", "Medium"),
-    SmartModeKind.ChildLock: ("applyRoomChildLockMode", None),
-}
+@dataclass(frozen=True)
+class SmartModeDef:
+    """A room smart mode we expose as a switch."""
+    field: str        # key on Room.smartModes
+    name: str         # entity display name
+    icon: str
+    mutation: str     # applyRoom<Mode>Mode
+    fan_mode: bool = False   # mode carries/requires a fanMode argument
+    schedule: bool = False   # mode carries/requires a schedule argument (Couch Potato)
 
-# Modes we expose as switches (those we can both read and write).
-TOGGLEABLE_SMART_MODES = tuple(ROOM_MODE_MUTATIONS.keys())
 
-_SMARTMODES_SELECTION = " ".join(f"{field} {{ isEnabled }}" for field in SMART_MODE_FIELD.values())
+# The modes Mila exposes in the app (Quarantine/PowerSaver/Chronic are readable
+# but not offered as user toggles, so they are intentionally excluded).
+SMART_MODES = (
+    SmartModeDef("quiet", "Quiet", "mdi:ear-hearing-off", "applyRoomQuietMode"),
+    SmartModeDef("housekeeper", "Housekeeper", "mdi:broom", "applyRoomHousekeeperMode"),
+    SmartModeDef("sleep", "Sleep", "mdi:sleep", "applyRoomSleepMode", fan_mode=True),
+    SmartModeDef("turndown", "Turndown", "mdi:bed", "applyRoomTurndownMode", fan_mode=True),
+    SmartModeDef("whitenoise", "White Noise", "mdi:waveform", "applyRoomWhitenoiseMode", fan_mode=True),
+    SmartModeDef("childLock", "Child Lock", "mdi:lock", "applyRoomChildLockMode"),
+    SmartModeDef("morningRoutine", "Morning Shift", "mdi:weather-sunset-up", "applyRoomMorningRoutineMode", fan_mode=True),
+    SmartModeDef("couchPotato", "Couch Potato", "mdi:sofa", "applyRoomCouchPotatoMode", schedule=True),
+)
 
-_ROOM_SMARTMODES_QUERY = gql(
-    """
-    query {
-      owner {
-        appliances {
-          id
-          room { id smartModes { %s } }
-        }
-      }
-    }
-    """
-    % _SMARTMODES_SELECTION
+DEFAULT_FAN_MODE = "Medium"
+DEFAULT_SCHEDULE = {"localStart": "00:00", "localEnd": "23:59:59", "scheduleMode": "Everyday"}
+
+# performanceConfig (fan) constants
+PERFORMANCE_MODE_AUTOMATIC = "Automatic"
+PERFORMANCE_MODE_MANUAL = "Manual"
+DEFAULT_PROFILE = "Normal"
+FAN_SPEED_OFF = "TurnedOff"
+
+
+def fan_speed_enum(percentage: Optional[int]) -> str:
+    """Map a Home Assistant percentage (0..100) to a Mila FanSpeed enum value."""
+    if not percentage or percentage <= 0:
+        return FAN_SPEED_OFF
+    step = max(10, min(100, round(percentage / 10) * 10))
+    return f"Speed{step}"
+
+
+def _mode_selection(mode: SmartModeDef) -> str:
+    fields = ["isEnabled"]
+    if mode.fan_mode:
+        fields.append("fanMode")
+    if mode.schedule:
+        fields += ["localStart", "localEnd", "scheduleMode"]
+    return f"{mode.field} {{ {' '.join(fields)} }}"
+
+
+_ROOM_QUERY = gql(
+    "query { owner { appliances { id room { id occupants "
+    "performanceConfig { mode profile fanSpeed } "
+    "smartModes { %s } } } } }"
+    % " ".join(_mode_selection(m) for m in SMART_MODES)
 )
 
 
 class MilaRoomModes:
-    """Reads/writes room-scoped smart modes against the current Mila API."""
+    """Reads/writes room-scoped smart modes and fan config on the current API."""
 
     def __init__(self, auth: AbstractAsyncSession) -> None:
         self._auth = auth
 
     def _client(self) -> Client:
-        # A fresh client (and transport) per call keeps read and write operations
-        # independent and safe if they ever overlap.
+        # A fresh client (and transport) per call keeps overlapping read/write
+        # operations independent.
         return Client(transport=AuthenticatedAIOHTTPTransport(API_BASE_URL, self._auth))
 
-    async def async_get_appliance_smart_modes(self) -> dict[str, dict[str, Any]]:
-        """Return {appliance_id: {field: {"isEnabled": bool}}} for every appliance."""
+    async def async_get_room_data(self) -> dict[str, dict[str, Any]]:
+        """Return {appliance_id: {smartModes, performanceConfig, occupants}}."""
         async with self._client() as session:
-            data = await session.execute(_ROOM_SMARTMODES_QUERY)
+            data = await session.execute(_ROOM_QUERY)
 
         result: dict[str, dict[str, Any]] = {}
         for appliance in data.get("owner", {}).get("appliances", []):
             room = appliance.get("room") or {}
-            smart_modes = room.get("smartModes")
-            if smart_modes is not None:
-                result[appliance["id"]] = smart_modes
+            extras: dict[str, Any] = {}
+            for key in ("smartModes", "performanceConfig", "occupants"):
+                if room.get(key) is not None:
+                    extras[key] = room[key]
+            if extras:
+                result[appliance["id"]] = extras
         return result
 
     async def async_set_smart_mode(
-        self, room_id: Any, mode: SmartModeKind, is_enabled: bool
+        self,
+        room_id: Any,
+        mode: SmartModeDef,
+        is_enabled: bool,
+        current: Optional[dict[str, Any]] = None,
     ) -> None:
-        """Enable/disable a smart mode for a room via the room-scoped mutation."""
-        if mode not in ROOM_MODE_MUTATIONS:
-            raise ValueError(f"Smart mode '{mode}' cannot be toggled via the Mila API")
+        """Enable/disable a smart mode, preserving its fanMode/schedule."""
+        current = current or {}
+        var_defs = ["$rid: ID!", "$en: Boolean!"]
+        variables: dict[str, Any] = {"rid": room_id, "en": is_enabled}
+        args = ["roomId: $rid", "isEnabled: $en"]
 
-        mutation_name, fan_mode = ROOM_MODE_MUTATIONS[mode]
-        fan_arg = f", fanMode: {fan_mode}" if fan_mode else ""
+        if mode.fan_mode:
+            fan_mode = current.get("fanMode") or DEFAULT_FAN_MODE
+            args.append(f"fanMode: {fan_mode}")  # enum literal
+        if mode.schedule:
+            start = current.get("localStart") or DEFAULT_SCHEDULE["localStart"]
+            end = current.get("localEnd") or DEFAULT_SCHEDULE["localEnd"]
+            schedule_mode = current.get("scheduleMode") or DEFAULT_SCHEDULE["scheduleMode"]
+            var_defs += ["$ls: LocalTime!", "$le: LocalTime!"]
+            variables.update({"ls": start, "le": end})
+            args.append(
+                f"schedule: {{ localStart: $ls, localEnd: $le, scheduleMode: {schedule_mode} }}"
+            )
+
         mutation = gql(
-            f"mutation($rid: ID!, $en: Boolean!) {{ "
-            f"{mutation_name}(roomId: $rid, isEnabled: $en{fan_arg}) {{ id }} }}"
+            f"mutation({', '.join(var_defs)}) {{ "
+            f"{mode.mutation}({', '.join(args)}) {{ id }} }}"
         )
         async with self._client() as session:
-            await session.execute(mutation, variable_values={"rid": room_id, "en": is_enabled})
+            await session.execute(mutation, variable_values=variables)
+
+    async def async_set_performance_config(
+        self, room_id: Any, mode: str, profile: str, fan_speed: str
+    ) -> None:
+        """Set the fan performance config (Automatic/Manual + profile + speed)."""
+        mutation = gql(
+            "mutation($input: ApplyRoomPerformanceConfigInput!) { "
+            "applyRoomPerformanceConfig(input: $input) { __typename } }"
+        )
+        payload = {"roomId": room_id, "mode": mode, "profile": profile, "fanSpeed": fan_speed}
+        async with self._client() as session:
+            await session.execute(mutation, variable_values={"input": payload})
