@@ -114,18 +114,19 @@ class MilaUpdateCoordinator(DataUpdateCoordinator):
             async with async_timeout.timeout(self._timeout):
                 data[DATAKEY_LOCATION] = {f"loc_{x['id']}": x for x in await self._api.get_location_data()}
 
-            # Smart modes moved onto the Room in the current API; fetch them
-            # separately and merge into each appliance's room data so the switch
-            # entities can read their state. A failure here must not break the
-            # rest of the update (sensors, fan, etc.).
+            # Smart modes, fan (performance) config and occupancy moved onto the
+            # Room in the current API; fetch them separately and merge into each
+            # appliance's room data so the entities can read them. A failure here
+            # must not break the rest of the update (sensors, etc.).
             try:
                 async with async_timeout.timeout(self._timeout):
-                    smart_modes = await self.room_modes.async_get_appliance_smart_modes()
+                    room_data = await self.room_modes.async_get_room_data()
                 for appliance_id, appliance in data[DATAKEY_APPLIANCE].items():
-                    if appliance_id in smart_modes:
-                        appliance.setdefault("room", {})["smartModes"] = smart_modes[appliance_id]
+                    extras = room_data.get(appliance_id)
+                    if extras:
+                        appliance.setdefault("room", {}).update(extras)
             except Exception as ex:  # noqa: BLE001 - defensive; keep the update alive
-                _LOGGER.warning("Unable to fetch Mila smart modes: %s", ex)
+                _LOGGER.warning("Unable to fetch Mila room data (smart modes/fan): %s", ex)
 
             #build the device list if needed
             if not self._initialized:
