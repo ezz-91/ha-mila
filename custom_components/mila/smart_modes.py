@@ -66,6 +66,18 @@ def fan_speed_enum(percentage: Optional[int]) -> str:
     return f"Speed{step}"
 
 
+def fan_speed_to_percentage(fan_speed: Optional[str]) -> Optional[int]:
+    """Map a Mila FanSpeed enum value ('Speed20'/'TurnedOff') to a percentage."""
+    if not fan_speed or fan_speed == FAN_SPEED_OFF:
+        return 0
+    if fan_speed.startswith("Speed"):
+        try:
+            return int(fan_speed[len("Speed"):])
+        except ValueError:
+            return None
+    return None
+
+
 def _mode_selection(mode: SmartModeDef) -> str:
     fields = ["isEnabled"]
     if mode.fan_mode:
