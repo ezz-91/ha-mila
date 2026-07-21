@@ -53,7 +53,9 @@ class MilaAppliance(MilaDevice):
         return self._appliance_data[self.id]
 
     async def set_smart_mode(self, mode: SmartModeKind, is_enabled: bool):
-        await self._api.set_smart_mode(self.id, mode, is_enabled)
+        # Smart modes are room-scoped in the current Mila API (milasdk's
+        # appliance-scoped mutations no longer exist server-side).
+        await self._coordinator.room_modes.async_set_smart_mode(self.room_id, mode, is_enabled)
         await self._coordinator.async_request_refresh()
 
     async def set_sound_mode(self, mode: SoundsConfig):
@@ -107,11 +109,11 @@ class MilaAppliance(MilaDevice):
             MilaApplianceMeasurementSensor(self, "VOC", ApplianceSensorKind.Voc, device_class=SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS, uom=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER, uom_conversion_factor=TVOC_PPB_TO_UGM3),
             MilaApplianceMeasurementSensor(self, "Temperature", ApplianceSensorKind.Temperature, uom=UnitOfTemperature.CELSIUS, device_class=SensorDeviceClass.TEMPERATURE, precision=1),
 
+            # Quarantine and PowerSaver are readable but have no room mutation on
+            # the current API, so they are not exposed as (toggleable) switches.
             MilaSmartModeSwitch(self, SmartModeKind.Quiet, SmartModeKind.Quiet, "mdi:ear-hearing-off"),
-            MilaSmartModeSwitch(self, SmartModeKind.Quarantine, SmartModeKind.Quarantine, "mdi:virus"),
             MilaSmartModeSwitch(self, "Child Lock", SmartModeKind.ChildLock, "mdi:lock"),
             MilaSmartModeSwitch(self, SmartModeKind.Housekeeper, SmartModeKind.Housekeeper, "mdi:broom"),
-            MilaSmartModeSwitch(self, "Power Saver", SmartModeKind.PowerSaver, "mdi:power"),
             MilaSmartModeSwitch(self, SmartModeKind.Sleep, SmartModeKind.Sleep, "mdi:sleep"),
             MilaSmartModeSwitch(self, SmartModeKind.Turndown, SmartModeKind.Turndown, "mdi:bed"),
             MilaSmartModeSwitch(self, SmartModeKind.Whitenoise, SmartModeKind.Whitenoise, "mdi:waveform"),
