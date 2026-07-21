@@ -107,6 +107,8 @@ class MilaAppliance(MilaDevice):
             MilaApplianceMeasurementSensor,
             MilaSmartModeSwitch,
             MilaApplianceFan,
+            MilaFanModeSelect,
+            MilaFanSpeedSelect,
             MilaSoundModeSelect,
             TVOC_PPB_TO_UGM3
         )
@@ -143,6 +145,10 @@ class MilaAppliance(MilaDevice):
             *(MilaSmartModeSwitch(self, mode) for mode in SMART_MODES),
 
             MilaApplianceFan(self),
+            # Dedicated, always-visible fan controls (the native fan card doesn't
+            # reliably surface these for this integration).
+            MilaFanModeSelect(self),
+            MilaFanSpeedSelect(self),
             MilaSoundModeSelect(self)
         ]
 
